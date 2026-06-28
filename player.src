@@ -1,0 +1,378 @@
+// machin-game-demo-player — a first-person walking character in a 3D scene.
+// Walk on platforms, jump, and push objects around. Toggle between walk
+// mode and free-fly camera with F.
+//
+//   ./build.sh && ./machin-game-demo-player
+
+// ── math3d ───────────────────────────────────────────────────────────────
+type Vec3 struct { x float y float z float }
+func v3(x, y, z) (v) { v = Vec3{x, y, z} }
+func v3_add(a, b) (r) { r = v3(a.x+b.x, a.y+b.y, a.z+b.z) }
+func v3_sub(a, b) (r) { r = v3(a.x-b.x, a.y-b.y, a.z-b.z) }
+func v3_scale(a, s) (r) { r = v3(a.x*s, a.y*s, a.z*s) }
+func v3_dot(a, b) (d) { d = a.x*b.x + a.y*b.y + a.z*b.z }
+func v3_len(a) (l) { l = sqrt(a.x*a.x + a.y*a.y + a.z*a.z) }
+func v3_len_sq(a) (d) { d = a.x*a.x + a.y*a.y + a.z*a.z }
+func v3_norm(a) (r) { l := v3_len(a) + 0.0000001  r = v3_scale(a, 1.0/l) }
+func v3_dist(a, b) (d) { d = v3_len(v3_sub(a, b)) }
+
+// ── raylib FFI ───────────────────────────────────────────────────────────
+extern "raylib" {
+    header "raylib.h"
+    link "raylib" link "GL" link "m" link "pthread" link "dl" link "rt" link "X11"
+    cstruct Color { r u8 g u8 b u8 a u8 }
+    cstruct Vector2 { x f32 y f32 }
+    cstruct Vector3 { x f32 y f32 z f32 }
+    cstruct Camera3D { position Vector3 target Vector3 up Vector3 fovy f32 projection i32 }
+    fn InitWindow(i32, i32, string)
+    fn SetTargetFPS(i32)
+    fn WindowShouldClose() bool
+    fn BeginDrawing()
+    fn EndDrawing()
+    fn ClearBackground(Color)
+    fn BeginMode3D(Camera3D)
+    fn EndMode3D()
+    fn DrawSphere(Vector3, f32, Color)
+    fn DrawCube(Vector3, f32, f32, f32, Color)
+    fn DrawLine3D(Vector3, Vector3, Color)
+    fn DrawGrid(i32, f32)
+    fn DrawText(string, i32, i32, i32, Color)
+    fn DisableCursor()
+    fn EnableCursor()
+    fn IsKeyDown(i32) bool
+    fn IsKeyPressed(i32) bool
+    fn GetMouseDelta() Vector2
+    fn GetFrameTime() f32
+    fn CloseWindow()
+}
+
+// ── helpers ──────────────────────────────────────────────────────────────
+func col(r, g, b) (c) { c = Color{r, g, b, 255} }
+func col_a(r, g, b, a) (c) { c = Color{r, g, b, a} }
+func rlv(v) (o) { o = Vector3{v.x, v.y, v.z} }
+func clampf(v, lo, hi) (o) { o = v  if o < lo { o = lo }  if o > hi { o = hi } }
+
+// ── constants ────────────────────────────────────────────────────────────
+var GRAVITY    = -22.0
+var JUMP_VEL   = 9.0
+var WALK_SPD   = 6.5
+var SPRINT_SPD = 11.0
+var EYE_H      = 1.6
+var P_RADIUS   = 0.35
+var FRICTION   = 0.85
+
+// ─── fly camera (reused) ─────────────────────────────────────────────────
+type FlyCam struct { pos Vec3  yaw float  pitch float }
+func fc_new() (c) {
+    // start above, looking at the playground
+    px := 0.0  py := 12.0  pz := 16.0
+    l := sqrt(px*px + py*py + pz*pz) + 0.0000001
+    c = FlyCam{v3(px, py, pz), atan2(0.0-px, 0.0-pz), asin(py/l)}
+}
+func fc_forward(c) (f) { f = v3(cos(c.pitch)*sin(c.yaw), sin(c.pitch)*-1.0, cos(c.pitch)*cos(c.yaw)) }
+func fc_right(c) (f) { f = v3(cos(c.yaw), 0.0, sin(c.yaw)*-1.0) }
+func fc_update(c, dt) (nc) {
+    nc = c
+    md := GetMouseDelta()
+    nc.yaw = c.yaw + md.x * 0.004
+    nc.pitch = c.pitch + md.y * 0.004
+    if nc.pitch > 1.4 { nc.pitch = 1.4 }
+    if nc.pitch < 0.0-1.4 { nc.pitch = 0.0-1.4 }
+    spd := 18.0 * dt
+    fwd := fc_forward(nc)
+    rit := fc_right(nc)
+    up := v3(0.0, 1.0, 0.0)
+    if IsKeyDown(87) { nc.pos = v3_add(nc.pos, v3_scale(fwd, spd)) }
+    if IsKeyDown(83) { nc.pos = v3_sub(nc.pos, v3_scale(fwd, spd)) }
+    if IsKeyDown(65) { nc.pos = v3_sub(nc.pos, v3_scale(rit, spd)) }
+    if IsKeyDown(68) { nc.pos = v3_add(nc.pos, v3_scale(rit, spd)) }
+    if IsKeyDown(81) { nc.pos = v3_sub(nc.pos, v3_scale(up, spd)) }
+    if IsKeyDown(69) { nc.pos = v3_add(nc.pos, v3_scale(up, spd)) }
+    if IsKeyDown(340) { spd = spd * 3.0 }
+}
+func fc_camera(c) (cam) {
+    fwd := fc_forward(c)
+    tgt := v3_add(c.pos, fwd)
+    cam = Camera3D{rlv(c.pos), rlv(tgt), Vector3{0.0, 1.0, 0.0}, 60.0, 0}
+}
+
+// ─── pushable object ────────────────────────────────────────────────────
+type PushObj struct {
+    pos    Vec3
+    vel    Vec3
+    radius float
+    cr int  cg int  cb int
+}
+
+func obj_new(x, y, z, r, cr, cg, cb) (o) {
+    o = PushObj{v3(x, y, z), v3(0.0, 0.0, 0.0), r, cr, cg, cb}
+}
+
+// ─── platform ────────────────────────────────────────────────────────────
+type Plat struct {
+    x float  y float  z float
+    w float  h float  d float  // half-extents
+    cr int  cg int  cb int
+}
+
+// ── render scene ─────────────────────────────────────────────────────────
+func draw_scene(cam, platforms, np, objects, no, px, py, pz, walk_mode) {
+    BeginMode3D(cam)
+
+    // ground grid
+    DrawGrid(30, 1.5)
+
+    // platforms
+    k := 0
+    while k < np {
+        pl := platforms[k]
+        DrawCube(Vector3{pl.x, pl.y, pl.z}, pl.w*2, pl.h*2, pl.d*2, col(pl.cr, pl.cg, pl.cb))
+        k = k + 1
+    }
+
+    // objects
+    k = 0
+    while k < no {
+        o := objects[k]
+        DrawSphere(rlv(o.pos), o.radius, col(o.cr, o.cg, o.cb))
+        k = k + 1
+    }
+
+    // player shadow ring at feet
+    if walk_mode == 1 {
+        DrawSphere(Vector3{px, 0.02, pz}, 0.35, col_a(60, 60, 80, 100))
+    }
+
+    EndMode3D()
+}
+
+// ── main ─────────────────────────────────────────────────────────────────
+func main() {
+    InitWindow(1100, 720, "machin — player")
+    SetTargetFPS(0)
+    DisableCursor()
+
+    // fly camera (default position for fly mode)
+    flycam := fc_new()
+
+    // player state
+    px := 0.0
+    py := 0.5 + EYE_H
+    pz := 4.0
+    pvx := 0.0
+    pvy := 0.0
+    pvz := 0.0
+    yaw := 0.0
+    pitch := 0.0
+    grounded := 0
+    walk_mode := 1    // 1 = walking, 0 = flying
+
+    // scene
+    platforms := []Plat{}
+    platforms = append(platforms, Plat{4.0, 0.5, -1.0, 2.0, 0.5, 2.0, 100, 100, 140})
+    platforms = append(platforms, Plat{-3.5, 1.5, 2.0, 1.8, 0.5, 1.8, 140, 100, 100})
+    platforms = append(platforms, Plat{5.5, 2.5, -4.0, 1.5, 0.5, 1.5, 100, 140, 100})
+    platforms = append(platforms, Plat{-5.0, 0.25, -3.0, 1.2, 0.25, 1.2, 80, 80, 110})
+    np := len(platforms)
+
+    objects := []PushObj{}
+    objects = append(objects, obj_new(2.0, 0.5, 2.5, 0.45, 230, 120, 80))
+    objects = append(objects, obj_new(-2.0, 0.5, -1.5, 0.40, 80, 180, 230))
+    objects = append(objects, obj_new(0.5, 1.0, -1.0, 0.35, 200, 200, 100))
+    objects = append(objects, obj_new(4.0, 1.0, -1.0, 0.40, 230, 150, 200))
+    objects = append(objects, obj_new(-4.5, 0.5, 2.0, 0.50, 150, 220, 140))
+    no := len(objects)
+
+    // ── main loop ────────────────────────────────────────────────────
+    while WindowShouldClose() == false {
+        dt := GetFrameTime()
+        if dt > 0.1 { dt = 0.016666 }
+
+        // toggle walk/fly mode
+        if IsKeyPressed(70) {  // F
+            walk_mode = 1 - walk_mode
+            if walk_mode == 1 {  // switching to walk: put camera at player pos
+                yaw = flycam.yaw
+                pitch = flycam.pitch
+                px = flycam.pos.x
+                pz = flycam.pos.z
+                py = clampf(flycam.pos.y, 0.5 + EYE_H, 20.0)
+                pvx = 0.0
+                pvy = 0.0
+                pvz = 0.0
+            }
+        }
+
+        if walk_mode == 1 {
+            // ── walk mode input ──────────────────────────────────────
+            md := GetMouseDelta()
+            yaw = yaw + md.x * 0.004
+            pitch = pitch + md.y * 0.004
+            if pitch > 1.4 { pitch = 1.4 }
+            if pitch < 0.0-1.4 { pitch = 0.0-1.4 }
+
+            spd := WALK_SPD
+            if IsKeyDown(340) { spd = SPRINT_SPD }
+
+            cf := cos(yaw)
+            sf := sin(yaw)
+
+            // forward/back/straf relative to camera yaw (horizontal only)
+            mx := 0.0
+            mz := 0.0
+            if IsKeyDown(87) { mx = mx + sf  mz = mz + cf }     // W (forward)
+            if IsKeyDown(83) { mx = mx - sf  mz = mz - cf }     // S (back)
+            if IsKeyDown(65) { mx = mx - cf  mz = mz + sf }     // A (left)
+            if IsKeyDown(68) { mx = mx + cf  mz = mz - sf }     // D (right)
+
+            // normalize horizontal movement
+            mlen := sqrt(mx*mx + mz*mz)
+            if mlen > 0.0001 {
+                mx = mx / mlen * spd
+                mz = mz / mlen * spd
+            }
+
+            // apply horizontal acceleration
+            accel := 12.0
+            pvx = pvx + (mx - pvx) * clampf(accel * dt, 0.0, 1.0)
+            pvz = pvz + (mz - pvz) * clampf(accel * dt, 0.0, 1.0)
+
+            // jump
+            if IsKeyPressed(32) && grounded == 1 {  // SPACE
+                pvy = JUMP_VEL
+                grounded = 0
+            }
+
+            // gravity
+            pvy = pvy + GRAVITY * dt
+
+            // integrate
+            px = px + pvx * dt
+            py = py + pvy * dt
+            pz = pz + pvz * dt
+
+            // ground collision + friction
+            if py - EYE_H < 0.0 {
+                py = EYE_H
+                pvy = 0.0
+                grounded = 1
+                pvx = pvx * clampf(1.0 - FRICTION * dt * 10.0, 0.0, 1.0)
+                pvz = pvz * clampf(1.0 - FRICTION * dt * 10.0, 0.0, 1.0)
+            }
+
+            // platform collision (stand on top of platforms)
+            k := 0
+            while k < np {
+                pl := platforms[k]
+                top := pl.y + pl.h
+                // check if player foot is within platform XZ bounds
+                if px > pl.x - pl.w && px < pl.x + pl.w &&
+                   pz > pl.z - pl.d && pz < pl.z + pl.d &&
+                   py - EYE_H >= top - 0.5 && py - EYE_H <= top + 0.2 {
+                    py = top + EYE_H
+                    pvy = 0.0
+                    grounded = 1
+                }
+                k = k + 1
+            }
+
+            // push objects
+            k = 0
+            while k < no {
+                o := objects[k]
+                dx := px - o.pos.x
+                dz := pz - o.pos.z
+                dist := sqrt(dx*dx + dz*dz)
+                min_d := P_RADIUS + o.radius
+                if dist < min_d && dist > 0.0001 {
+                    push := (min_d - dist) / dist * 0.5
+                    // push object away
+                    o.pos.x = o.pos.x - dx * push
+                    o.pos.z = o.pos.z - dz * push
+                    o.vel.x = o.vel.x - dx * push * 3.0
+                    o.vel.z = o.vel.z - dz * push * 3.0
+                    // push player back
+                    px = px + dx * push
+                    pz = pz + dz * push
+                    objects[k] = o
+                }
+                k = k + 1
+            }
+
+            // apply object physics (gravity, ground)
+            k = 0
+            while k < no {
+                o := objects[k]
+                o.vel.y = o.vel.y + GRAVITY * dt
+                o.pos.x = o.pos.x + o.vel.x * dt
+                o.pos.y = o.pos.y + o.vel.y * dt
+                o.pos.z = o.pos.z + o.vel.z * dt
+                // ground
+                if o.pos.y < o.radius {
+                    o.pos.y = o.radius
+                    o.vel.y = 0.0
+                    o.vel.x = o.vel.x * 0.95
+                    o.vel.z = o.vel.z * 0.95
+                }
+                // platform top collision
+                k2 := 0
+                while k2 < np {
+                    pl := platforms[k2]
+                    top := pl.y + pl.h
+                    if o.pos.x > pl.x - pl.w && o.pos.x < pl.x + pl.w &&
+                       o.pos.z > pl.z - pl.d && o.pos.z < pl.z + pl.d &&
+                       o.pos.y - o.radius >= top - 0.3 && o.pos.y - o.radius <= top + 0.15 {
+                        o.pos.y = top + o.radius
+                        o.vel.y = 0.0
+                        o.vel.x = o.vel.x * 0.9
+                        o.vel.z = o.vel.z * 0.9
+                    }
+                    k2 = k2 + 1
+                }
+                objects[k] = o
+                k = k + 1
+            }
+
+        } else {
+            // ── fly mode ─────────────────────────────────────────────
+            flycam = fc_update(flycam, dt)
+        }
+
+        // ── render ───────────────────────────────────────────────────
+        BeginDrawing()
+        ClearBackground(col(14, 16, 26))
+
+        // camera + 3D view
+        if walk_mode == 1 {
+            cp := v3(px, py, pz)
+            lx := cos(pitch) * sin(yaw)
+            ly := sin(pitch) * -1.0
+            lz := cos(pitch) * cos(yaw)
+            ct := v3_add(cp, v3(lx, ly, lz))
+            wcam := Camera3D{rlv(cp), rlv(ct), Vector3{0.0, 1.0, 0.0}, 60.0, 0}
+            draw_scene(wcam, platforms, np, objects, no, px, py, pz, walk_mode)
+        } else {
+            fcam := fc_camera(flycam)
+            draw_scene(fcam, platforms, np, objects, no, px, py, pz, walk_mode)
+        }
+
+        // HUD
+        mode := "WALK"
+        if walk_mode == 0 { mode = "FLY" }
+        DrawText("machin — player [" + mode + "]", 16, 12, 22, col(235, 238, 248))
+        help := "WASD move · mouse look · SPACE jump · Shift sprint"
+        if walk_mode == 0 { help = "WASD fly · mouse look · Q/E up/down · Shift boost" }
+        DrawText(help, 16, 38, 14, col(140, 150, 175))
+        DrawText("F toggle walk/fly · R reset cam  |  " + str(no) + " objects", 16, 56, 13, col(110, 120, 145))
+
+        // crosshair when walking
+        if walk_mode == 1 {
+            DrawText("+", 545, 355, 20, col_a(200, 200, 220, 140))
+        }
+
+        EndDrawing()
+    }
+
+    EnableCursor()
+    CloseWindow()
+}
